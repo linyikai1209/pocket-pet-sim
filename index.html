@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>口袋寵物模擬器（毅愷版）</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #15161a; color: #e8e8ea; font: 15px/1.6 "Microsoft JhengHei UI", system-ui, sans-serif; }
+  main { display: grid; gap: 18px; justify-items: center; padding: 24px; }
+  .board { width: 300px; height: 300px; border-radius: 50%; background: #2a2b30; display: grid; place-items: center; box-shadow: inset 0 0 0 10px #3a3b42; }
+  canvas { width: 240px; height: 240px; border-radius: 50%; touch-action: none; cursor: pointer; }
+  .ctrl { display: grid; grid-template-columns: auto 1fr auto; gap: 8px 12px; align-items: center; width: 320px; }
+  button { padding: 8px 14px; border: 1px solid #444; border-radius: 8px; background: #26272d; color: inherit; font: inherit; cursor: pointer; }
+  .hint { color: #9aa3b5; font-size: 13px; max-width: 320px; }
+  #stats { font-variant-numeric: tabular-nums; color: #9aa3b5; font-size: 13px; }
+</style>
+</head>
+<body>
+<main>
+  <div class="board"><canvas id="screen" width="240" height="240" aria-label="寵物螢幕：點一下戳他，按住不放讓他融化"></canvas></div>
+  <div class="ctrl">
+    <label for="hour">時間</label><input id="hour" type="range" min="0" max="23" step="1"><span id="hourOut"></span>
+    <label for="bat">電量</label><input id="bat" type="range" min="0" max="100" step="1" value="80"><span id="batOut"></span>
+    <label for="chg">接 USB</label><input id="chg" type="checkbox"><span></span>
+  </div>
+  <div><button id="shake" type="button">搖一搖</button> <button id="reset" type="button">清除記憶</button></div>
+  <p id="stats"></p>
+  <p class="hint">點一下：戳他。按住 0.6 秒：融化，放開後他會裝沒事。三秒內戳五下會生氣。電量低於 25% 又沒接 USB 會抱著電池睡覺。時間調到 23 點以後他最有精神，早上 7 到 11 點會賴床。</p>
+</main>
+<script>
+// 寵物大腦：模擬器和韌體共用同一套規則（韌體版在 src/brain.h，改這裡要同步改那裡）
+(function () {
+  const IDLE_ACTS = ['helmet', 'doodle', 'selfie', 'critic'];
+
+  function create(saved) {
+    return {
+      mood: 'normal', state: 'idle', stateMs: 0, stateLen: 0,
+      idleIn: 9000, blinkIn: 2500, blinking: 0,
+      taps: 0, tapWindow: 0, pressMs: -1, sleepPeek: 0,
+      seed: 12345,
+      mem: Object.assign({ affection: 50, pokes: 0, melts: 0, shakes: 0 }, saved || {}),
+      dirty: false,
+    };
+  }
+
+  // 固定的亂數公式，讓模擬器和板子跑出一樣的順序
+  function rand(p, n) { p.seed = (Math.imul(p.seed, 1103515245) + 12345) >>> 0; return (p.seed >>> 16) % n; }
+
+  function baseMood(hour, battery, charging) {
+    if (battery < 25 && !charging) return 'sleepy';
+    if (hour >= 23 || hour < 4) return 'hyper';   // 夜貓子：半夜最有精神
+    if (hour >= 7 && hour < 11) return 'groggy';  // 早上賴床
+    return 'normal';
+  }
+
+  function enter(p, state, len) { p.state = state; p.stateMs = 0; p.stateLen = len; }
+  function bump(p, key, n) {
+    p.mem[key] = Math.min(key === 'affection' ? 100 : 1e9, Math.max(0, p.mem[key] + n));
+    p.dirty = true;
+  }
+
+  // ev: { tap, pressStart, pressEnd, shake }
+  function tick(p, dt, hour, battery, charging, ev) {
+    ev = ev || {};
+    p.mood = baseMood(hour, battery, charging);
+    p.stateMs += dt;
+    if (ev.pressStart) p.pressMs = 0;
+    else if (p.pressMs >= 0) p.pressMs += dt;
+
+    if (p.mood === 'sleepy') {
+      // 沒電：抱著電池睡，戳他只會瞇眼抗議一下
+      if (ev.tap || ev.pressStart || ev.shake) p.sleepPeek = 1500;
+      if (ev.pressEnd) p.pressMs = -1;
+      p.sleepPeek = Math.max(0, p.sleepPeek - dt);
+      if (p.state !== 'sleep') enter(p, 'sleep', 0);
+      return view(p);
+    }
+    if (p.state === 'sleep') enter(p, 'idle', 0);
+
+    if (ev.pressEnd) {
+      if (p.state === 'melt') enter(p, 'deny', 1600);  // 嘴硬心軟：放開立刻裝沒事
+      p.pressMs = -1;
+    } else if (p.pressMs >= 600 && p.state !== 'melt') {
+      enter(p, 'melt', 0); bump(p, 'melts', 1); bump(p, 'affection', 3);
+    }
+
+    if (ev.shake && p.state !== 'melt') { enter(p, 'dash', 1600); bump(p, 'shakes', 1); }
+
+    p.tapWindow = Math.max(0, p.tapWindow - dt);
+    if (p.tapWindow === 0) p.taps = 0;
+    if (ev.tap && p.state !== 'melt') {
+      bump(p, 'pokes', 1);
+      p.taps++; p.tapWindow = 3000;
+      if (p.taps >= 5) { enter(p, 'annoyed', 2000); p.taps = 0; bump(p, 'affection', -1); }
+      else { enter(p, 'poked', 800); bump(p, 'affection', 1); }
+    }
+
+    if (p.stateLen && p.stateMs >= p.stateLen) enter(p, 'idle', 0);
+
+    if (p.state === 'idle') {
+      p.idleIn -= dt;
+      if (p.idleIn <= 0) {
+        const act = IDLE_ACTS[rand(p, IDLE_ACTS.length)];
+        enter(p, p.mood === 'groggy' && rand(p, 2) ? 'yawn' : act, 3000);
+        p.idleIn = (p.mood === 'hyper' ? 5000 : 9000) + rand(p, 6000);
+      }
+    }
+
+    p.blinkIn -= dt;
+    if (p.blinkIn <= 0) { p.blinking = 150; p.blinkIn = 2000 + rand(p, 3000); }
+    p.blinking = Math.max(0, p.blinking - dt);
+    return view(p);
+  }
+
+  function view(p) {
+    return { state: p.state, mood: p.mood, t: p.stateMs, blink: p.blinking > 0, peek: p.sleepPeek > 0, affection: p.mem.affection };
+  }
+
+  const api = { create, tick, baseMood };
+  if (typeof module !== 'undefined') module.exports = api; else window.PetBrain = api;
+})();
+
+</script>
+<script>
+// 畫面：只用圓、橢圓、圓角方塊、三角形、線、文字這幾種基本圖形，韌體 src/render.h 逐行對應
+(function () {
+  const C = {
+    bgNormal: '#1B2A4A', bgHyper: '#2E1A52', bgGroggy: '#34343F', bgSleep: '#0E1520',
+    body: '#F2C14E', bodyDark: '#C99A2E', white: '#FFFFFF', ink: '#20202A', blush: '#F58BA0',
+    red: '#E8313A', visor: '#1A1A22', phone: '#2B2B33', flash: '#FFF7C2', star: '#FFE36E',
+    green: '#4CD964', pink: '#FF5FA2', cyan: '#3EC8F0', textDim: '#9AA3B5',
+  };
+  const BUBBLE = { poked: '!', annoyed: 'STOP', deny: 'NOT ME', dash: 'SHIFT!', critic: 'BAD COLOR', selfie: '#OOTD', yawn: '...' };
+
+  function draw(g, v, ms, battery) {
+    const bg = v.mood === 'hyper' ? C.bgHyper : v.mood === 'groggy' ? C.bgGroggy : v.mood === 'sleepy' ? C.bgSleep : C.bgNormal;
+    g.clear(bg);
+    if (v.mood === 'hyper') for (let i = 0; i < 6; i++) {
+      const tw = ((ms / 300 + i * 7) | 0) % 3;
+      g.circle(40 + i * 32, 45 + (i % 2) * 150, tw + 1, C.star);
+    }
+
+    const melt = v.state === 'melt' ? Math.min(1, v.t / 400) : 0;
+    const bob = v.state === 'idle' || v.state === 'helmet' ? Math.round(Math.sin(ms / 400) * 3) : 0;
+    const shake = v.state === 'dash' ? Math.round(Math.sin(ms / 30) * 4) : v.state === 'annoyed' ? Math.round(Math.sin(ms / 50) * 2) : 0;
+    const cx = 120 + shake, cy = 132 + bob + Math.round(melt * 22);
+    const rx = 70 + Math.round(melt * 22), ry = 70 - Math.round(melt * 26);
+
+    if (v.state === 'dash') for (let i = 0; i < 4; i++) g.line(18, 100 + i * 18, 45 + ((ms / 20 + i * 13) % 25), 100 + i * 18, C.white);
+
+    g.ellipse(cx, cy + 4, rx, ry, C.bodyDark);
+    g.ellipse(cx, cy, rx, ry, C.body);
+
+    if (v.state === 'sleep') { drawSleep(g, cx, cy, ms, v.peek); drawBattery(g, battery); return; }
+
+    const ey = cy - 12, lx = cx - 26, rxe = cx + 26;
+    if (v.state === 'melt') {
+      g.line(lx - 9, ey + 3, lx, ey - 5, C.ink); g.line(lx, ey - 5, lx + 9, ey + 3, C.ink);
+      g.line(rxe - 9, ey + 3, rxe, ey - 5, C.ink); g.line(rxe, ey - 5, rxe + 9, ey + 3, C.ink);
+    } else if (v.blink || v.state === 'yawn') {
+      g.line(lx - 10, ey, lx + 10, ey, C.ink); g.line(rxe - 10, ey, rxe + 10, ey, C.ink);
+    } else if (v.state === 'annoyed') {
+      g.line(lx - 10, ey - 6, lx + 10, ey + 2, C.ink); g.line(rxe - 10, ey + 2, rxe + 10, ey - 6, C.ink);
+      g.circle(lx, ey + 6, 4, C.ink); g.circle(rxe, ey + 6, 4, C.ink);
+    } else {
+      const er = v.state === 'poked' ? 15 : v.mood === 'hyper' ? 14 : 12;
+      const pr = v.state === 'poked' ? 4 : 6;
+      const px = v.state === 'deny' ? 6 : v.state === 'selfie' ? -5 : 0;
+      g.circle(lx, ey, er, C.white); g.circle(rxe, ey, er, C.white);
+      g.circle(lx + px, ey + 1, pr, C.ink); g.circle(rxe + px, ey + 1, pr, C.ink);
+      if (v.mood === 'hyper') { g.circle(lx - 4, ey - 4, 2, C.white); g.circle(rxe - 4, ey - 4, 2, C.white); }
+      if (v.mood === 'groggy') { g.rrect(lx - er - 1, ey - er - 1, er * 2 + 2, er + 2, 3, C.body); g.rrect(rxe - er - 1, ey - er - 1, er * 2 + 2, er + 2, 3, C.body); }
+    }
+
+    if (v.state === 'melt' || v.state === 'deny') { g.ellipse(cx - 44, cy + 6, 9, 5, C.blush); g.ellipse(cx + 44, cy + 6, 9, 5, C.blush); }
+
+    const my = cy + 18;
+    if (v.state === 'poked') g.circle(cx, my, 7, C.ink);
+    else if (v.state === 'yawn') g.ellipse(cx, my + 2, 10, 4 + Math.round(Math.abs(Math.sin(v.t / 500)) * 8), C.ink);
+    else if (v.state === 'annoyed' || v.mood === 'groggy') { g.line(cx - 10, my + 4, cx, my, C.ink); g.line(cx, my, cx + 10, my + 4, C.ink); }
+    else if (v.state === 'deny') g.line(cx - 9, my, cx + 9, my, C.ink);
+    else { g.line(cx - 10, my, cx, my + 6, C.ink); g.line(cx, my + 6, cx + 10, my, C.ink); }
+
+    if (v.state === 'helmet' || v.state === 'dash') {
+      g.rrect(cx - 60, cy - ry - 4, 120, 46, 22, C.red);
+      g.rrect(cx - 52, cy - ry + 22, 104, 10, 4, C.visor);
+      g.rrect(cx - 4, cy - ry - 4, 8, 26, 3, C.white);
+    }
+    if (v.state === 'doodle' || v.state === 'critic') {
+      g.line(cx + 52, cy + 20, cx + 78, cy - 10, C.ink);
+      g.circle(cx + 78, cy - 10, 3, C.red);
+      if (v.state === 'critic') {
+        g.rrect(cx - 72, cy + 34, 16, 16, 3, C.green); g.rrect(cx - 52, cy + 34, 16, 16, 3, C.pink);
+        g.line(cx - 74, cy + 32, cx - 34, cy + 52, C.red); g.line(cx - 34, cy + 32, cx - 74, cy + 52, C.red);
+      } else {
+        for (let i = 0; i < 5; i++) g.circle(cx + 30 + i * 8, cy + 44 + ((i % 2) ? 4 : -4), 3, i % 2 ? C.cyan : C.pink);
+      }
+    }
+    if (v.state === 'selfie') {
+      g.rrect(cx - 92, cy - 36, 26, 44, 5, C.phone);
+      if (((v.t / 250) | 0) % 4 === 0) g.circle(cx - 79, cy - 28, 7, C.flash);
+    }
+
+    const b = BUBBLE[v.state];
+    if (b) {
+      const w = b.length * 12 + 16;
+      g.rrect(120 - w / 2, 22, w, 26, 10, C.white);
+      g.tri(112, 46, 128, 46, 120, 56, C.white);
+      g.text(b, 120, 35, 2, C.ink);
+    }
+    drawBattery(g, battery);
+  }
+
+  function drawSleep(g, cx, cy, ms, peek) {
+    const ey = cy - 12;
+    if (peek) { g.circle(cx - 26, ey, 5, C.ink); g.line(cx + 16, ey, cx + 36, ey, C.ink); }
+    else { g.line(cx - 36, ey, cx - 16, ey, C.ink); g.line(cx + 16, ey, cx + 36, ey, C.ink); }
+    g.ellipse(cx, cy + 20, 5, 3 + Math.round(Math.abs(Math.sin(ms / 700)) * 3), C.ink);
+    g.rrect(cx - 22, cy + 34, 44, 22, 4, C.white);
+    g.rrect(cx + 22, cy + 40, 5, 10, 2, C.white);
+    g.rrect(cx - 19, cy + 37, 8, 16, 2, C.red);
+    const z = ((ms / 600) | 0) % 3;
+    for (let i = 0; i <= z; i++) g.text('z', cx + 50 + i * 14, cy - 50 - i * 14, 2 + i, C.white);
+  }
+
+  function drawBattery(g, battery) {
+    const col = battery < 25 ? C.red : C.green;
+    g.rrect(106, 206, 28, 12, 3, C.textDim);
+    g.rrect(134, 209, 3, 6, 1, C.textDim);
+    g.rrect(108, 208, Math.max(1, Math.round(24 * battery / 100)), 8, 2, col);
+  }
+
+  const api = { draw, C };
+  if (typeof module !== 'undefined') module.exports = api; else window.PetRender = api;
+})();
+
+</script>
+<script>
+  const cv = document.getElementById('screen'), ctx = cv.getContext('2d');
+  const $ = id => document.getElementById(id);
+  const saved = JSON.parse(localStorage.getItem('pocket-pet') || 'null');
+  const pet = PetBrain.create(saved);
+  $('hour').value = new Date().getHours();
+
+  // 和韌體同一組繪圖指令
+  const g = {
+    clear(c) { ctx.fillStyle = c; ctx.fillRect(0, 0, 240, 240); },
+    circle(x, y, r, c) { ctx.fillStyle = c; ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill(); },
+    ellipse(x, y, rx, ry, c) { ctx.fillStyle = c; ctx.beginPath(); ctx.ellipse(x, y, Math.max(1, rx), Math.max(1, ry), 0, 0, 7); ctx.fill(); },
+    rrect(x, y, w, h, r, c) { ctx.fillStyle = c; ctx.beginPath(); ctx.roundRect(x, y, w, h, r); ctx.fill(); },
+    tri(x1, y1, x2, y2, x3, y3, c) { ctx.fillStyle = c; ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.lineTo(x3, y3); ctx.fill(); },
+    line(x1, y1, x2, y2, c) { ctx.strokeStyle = c; ctx.lineWidth = 3; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke(); },
+    text(s, x, y, size, c) { ctx.fillStyle = c; ctx.font = `bold ${size * 8}px monospace`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(s, x, y); },
+  };
+
+  let ev = {}, down = false, downAt = 0;
+  cv.addEventListener('pointerdown', e => { down = true; downAt = performance.now(); ev.pressStart = true; cv.setPointerCapture(e.pointerId); });
+  const up = () => { if (!down) return; down = false; if (performance.now() - downAt < 600) ev.tap = true; ev.pressEnd = true; };
+  cv.addEventListener('pointerup', up);
+  cv.addEventListener('pointercancel', up);
+  $('shake').onclick = () => { ev.shake = true; };
+  $('reset').onclick = () => { localStorage.removeItem('pocket-pet'); location.reload(); };
+
+  let last = performance.now(), saveAt = 0;
+  function frame(now) {
+    const dt = Math.min(100, now - last); last = now;
+    const hour = +$('hour').value, bat = +$('bat').value, chg = $('chg').checked;
+    $('hourOut').textContent = hour + ' 點'; $('batOut').textContent = bat + '%';
+    const v = PetBrain.tick(pet, dt, hour, bat, chg, ev);
+    ev = {};
+    PetRender.draw(g, v, now, bat);
+    if (pet.dirty && now - saveAt > 2000) { localStorage.setItem('pocket-pet', JSON.stringify(pet.mem)); pet.dirty = false; saveAt = now; }
+    const m = pet.mem;
+    $('stats').textContent = `狀態 ${v.state}｜心情 ${v.mood}｜好感 ${m.affection}｜被戳 ${m.pokes} 次｜融化 ${m.melts} 次｜被搖 ${m.shakes} 次`;
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+</script>
+</body>
+</html>
