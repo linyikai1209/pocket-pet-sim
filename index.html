@@ -2,30 +2,38 @@
 <html lang="zh-Hant">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>口袋寵物模擬器（毅愷版）</title>
 <style>
-  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #15161a; color: #e8e8ea; font: 15px/1.6 "Microsoft JhengHei UI", system-ui, sans-serif; }
-  main { display: grid; gap: 18px; justify-items: center; padding: 24px; }
-  .board { width: 300px; height: 300px; border-radius: 50%; background: #2a2b30; display: grid; place-items: center; box-shadow: inset 0 0 0 10px #3a3b42; }
-  canvas { width: 240px; height: 240px; border-radius: 50%; touch-action: none; cursor: pointer; }
-  .ctrl { display: grid; grid-template-columns: auto 1fr auto; gap: 8px 12px; align-items: center; width: 320px; }
-  button { padding: 8px 14px; border: 1px solid #444; border-radius: 8px; background: #26272d; color: inherit; font: inherit; cursor: pointer; }
-  .hint { color: #9aa3b5; font-size: 13px; max-width: 320px; }
-  #stats { font-variant-numeric: tabular-nums; color: #9aa3b5; font-size: 13px; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; background: #15161a; color: #e8e8ea; font: 15px/1.6 "Microsoft JhengHei UI", system-ui, sans-serif; -webkit-tap-highlight-color: transparent; user-select: none; }
+  main { display: grid; gap: 16px; justify-items: center; width: 100%; max-width: 420px; padding: 20px 16px 28px; }
+  .board { width: min(300px, 80vw); aspect-ratio: 1; border-radius: 50%; background: #2a2b30; display: grid; place-items: center; box-shadow: inset 0 0 0 10px #3a3b42; }
+  canvas { width: min(240px, 64vw); aspect-ratio: 1; border-radius: 50%; touch-action: none; cursor: pointer; image-rendering: pixelated; }
+  .ctrl { display: grid; grid-template-columns: auto 1fr auto; gap: 10px 12px; align-items: center; width: min(320px, 90vw); }
+  .ctrl input[type=checkbox] { width: 20px; height: 20px; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; }
+  button { min-height: 44px; padding: 8px 16px; border: 1px solid #444; border-radius: 10px; background: #26272d; color: inherit; font: inherit; cursor: pointer; }
+  button:disabled { opacity: .6; cursor: default; }
+  .hint { color: #9aa3b5; font-size: 13px; max-width: 320px; margin: 0; }
+  #stats { font-variant-numeric: tabular-nums; color: #9aa3b5; font-size: 13px; margin: 0; text-align: center; }
 </style>
 </head>
 <body>
 <main>
-  <div class="board"><canvas id="screen" width="240" height="240" aria-label="寵物螢幕：點一下戳他，按住不放讓他融化"></canvas></div>
+  <div class="board"><canvas id="screen" width="240" height="240" aria-label="寵物螢幕：點一下戳他，按住不放讓他融化，甩動手機會讓他衝刺"></canvas></div>
   <div class="ctrl">
     <label for="hour">時間</label><input id="hour" type="range" min="0" max="23" step="1"><span id="hourOut"></span>
     <label for="bat">電量</label><input id="bat" type="range" min="0" max="100" step="1" value="80"><span id="batOut"></span>
     <label for="chg">接 USB</label><input id="chg" type="checkbox"><span></span>
   </div>
-  <div><button id="shake" type="button">搖一搖</button> <button id="reset" type="button">清除記憶</button></div>
+  <div class="row">
+    <button id="motion" type="button">開啟甩動感應</button>
+    <button id="shake" type="button">搖一搖</button>
+    <button id="reset" type="button">清除記憶</button>
+  </div>
   <p id="stats"></p>
-  <p class="hint">點一下：戳他。按住 0.6 秒：融化，放開後他會裝沒事。三秒內戳五下會生氣。電量低於 25% 又沒接 USB 會抱著電池睡覺。時間調到 23 點以後他最有精神，早上 7 到 11 點會賴床。</p>
+  <p class="hint">點一下：戳他。按住 0.6 秒：融化，放開後他會裝沒事。甩動手機：他會戴安全帽衝刺（手機要先按「開啟甩動感應」）。三秒內戳五下會生氣。電量低於 25% 又沒接 USB 會抱著電池睡覺。時間調到 23 點以後他最有精神，早上 7 到 11 點會賴床。</p>
 </main>
 <script>
 // 寵物大腦：模擬器和韌體共用同一套規則（韌體版在 src/brain.h，改這裡要同步改那裡）
@@ -242,15 +250,21 @@
   const pet = PetBrain.create(saved);
   $('hour').value = new Date().getHours();
 
+  // 先用 240 格畫完，再縮到 60×60 放大回來，做出像素風（畫的指令和韌體一樣）
+  const off = document.createElement('canvas'); off.width = off.height = 240;
+  const octx = off.getContext('2d');
+  const tiny = document.createElement('canvas'); tiny.width = tiny.height = 60;
+  const tctx = tiny.getContext('2d');
+
   // 和韌體同一組繪圖指令
   const g = {
-    clear(c) { ctx.fillStyle = c; ctx.fillRect(0, 0, 240, 240); },
-    circle(x, y, r, c) { ctx.fillStyle = c; ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill(); },
-    ellipse(x, y, rx, ry, c) { ctx.fillStyle = c; ctx.beginPath(); ctx.ellipse(x, y, Math.max(1, rx), Math.max(1, ry), 0, 0, 7); ctx.fill(); },
-    rrect(x, y, w, h, r, c) { ctx.fillStyle = c; ctx.beginPath(); ctx.roundRect(x, y, w, h, r); ctx.fill(); },
-    tri(x1, y1, x2, y2, x3, y3, c) { ctx.fillStyle = c; ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.lineTo(x3, y3); ctx.fill(); },
-    line(x1, y1, x2, y2, c) { ctx.strokeStyle = c; ctx.lineWidth = 3; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke(); },
-    text(s, x, y, size, c) { ctx.fillStyle = c; ctx.font = `bold ${size * 8}px monospace`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(s, x, y); },
+    clear(c) { octx.fillStyle = c; octx.fillRect(0, 0, 240, 240); },
+    circle(x, y, r, c) { octx.fillStyle = c; octx.beginPath(); octx.arc(x, y, r, 0, 7); octx.fill(); },
+    ellipse(x, y, rx, ry, c) { octx.fillStyle = c; octx.beginPath(); octx.ellipse(x, y, Math.max(1, rx), Math.max(1, ry), 0, 0, 7); octx.fill(); },
+    rrect(x, y, w, h, r, c) { octx.fillStyle = c; octx.beginPath(); octx.roundRect(x, y, w, h, r); octx.fill(); },
+    tri(x1, y1, x2, y2, x3, y3, c) { octx.fillStyle = c; octx.beginPath(); octx.moveTo(x1, y1); octx.lineTo(x2, y2); octx.lineTo(x3, y3); octx.fill(); },
+    line(x1, y1, x2, y2, c) { octx.strokeStyle = c; octx.lineWidth = 3; octx.lineCap = 'round'; octx.beginPath(); octx.moveTo(x1, y1); octx.lineTo(x2, y2); octx.stroke(); },
+    text(s, x, y, size, c) { octx.fillStyle = c; octx.font = `bold ${size * 8}px monospace`; octx.textAlign = 'center'; octx.textBaseline = 'middle'; octx.fillText(s, x, y); },
   };
 
   let ev = {}, down = false, downAt = 0;
@@ -261,6 +275,34 @@
   $('shake').onclick = () => { ev.shake = true; };
   $('reset').onclick = () => { localStorage.removeItem('pocket-pet'); location.reload(); };
 
+  // 甩動：加速度的變化量超過門檻就當成一次甩動，兩次之間至少隔 1.2 秒
+  let prevMag = null, lastFlick = -Infinity;
+  function onMotion(e) {
+    const a = e.accelerationIncludingGravity || e.acceleration;
+    if (!a) return;
+    const mag = Math.hypot(a.x || 0, a.y || 0, a.z || 0);
+    const jump = prevMag === null ? 0 : Math.abs(mag - prevMag);
+    prevMag = mag;
+    const now = performance.now();
+    if (jump > 14 && now - lastFlick > 1200) { lastFlick = now; ev.shake = true; }
+  }
+  const motionBtn = $('motion');
+  if (typeof DeviceMotionEvent === 'undefined') motionBtn.hidden = true;
+  motionBtn.onclick = async () => {
+    try {
+      // iOS 要在使用者點擊後才能要權限
+      if (typeof DeviceMotionEvent.requestPermission === 'function') {
+        if (await DeviceMotionEvent.requestPermission() !== 'granted') { motionBtn.textContent = '沒有感應權限'; return; }
+      }
+      window.addEventListener('devicemotion', onMotion);
+      motionBtn.textContent = '甩動感應已開';
+      motionBtn.disabled = true;
+    } catch (err) {
+      motionBtn.textContent = '此裝置無法感應';
+      motionBtn.disabled = true;
+    }
+  };
+
   let last = performance.now(), saveAt = 0;
   function frame(now) {
     const dt = Math.min(100, now - last); last = now;
@@ -269,6 +311,10 @@
     const v = PetBrain.tick(pet, dt, hour, bat, chg, ev);
     ev = {};
     PetRender.draw(g, v, now, bat);
+    tctx.imageSmoothingEnabled = true;
+    tctx.drawImage(off, 0, 0, 60, 60);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(tiny, 0, 0, 240, 240);
     if (pet.dirty && now - saveAt > 2000) { localStorage.setItem('pocket-pet', JSON.stringify(pet.mem)); pet.dirty = false; saveAt = now; }
     const m = pet.mem;
     $('stats').textContent = `狀態 ${v.state}｜心情 ${v.mood}｜好感 ${m.affection}｜被戳 ${m.pokes} 次｜融化 ${m.melts} 次｜被搖 ${m.shakes} 次`;
